@@ -1,6 +1,6 @@
-litellm
-aiohttp
-torch
-numpy
-pandas
-pyarrow
+aiohttp>=3.10,<4
+litellm>=1.60,<2
+numpy>=2.0,<3
+pandas>=2.2,<4
+pyarrow>=17
+torch>=2.5,<3

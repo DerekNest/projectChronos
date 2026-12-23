@@ -321,6 +321,19 @@ def summarize(frame: pd.DataFrame, n_boot: int = N_BOOTSTRAP) -> dict:
     return result
 
 
+def write_market_table(frame: pd.DataFrame, path: Path) -> None:
+    """mean brier per market, so the averages can be checked without downloading anything."""
+    forecasts = ["price"] + [c for c in frame.columns if c.startswith("tcn_")]
+    scores = frame[["set", "market", "outcome"]].copy()
+    for f in forecasts:
+        scores[f"brier_{f}"] = (frame[f] - frame["outcome"]) ** 2
+    grouped = scores.groupby(["set", "market", "outcome"])
+    table = grouped.mean()
+    table.insert(0, "windows", grouped.size())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table.round(6).to_csv(path)
+
+
 def print_summary(title: str, r: dict) -> None:
     print(f"\n{title}: {r['markets']} markets, {r['windows']} windows, "
           f"YES rate {r['yes_rate_markets']:.3f} by market, {r['yes_rate_windows']:.3f} by window")
@@ -357,6 +370,7 @@ def main() -> None:
         rows.extend(market_rows)
 
     frame = pd.DataFrame(rows)
+    write_market_table(frame, args.output.with_name("baseline_markets.csv"))
     results = {"funnel": funnel}
     print(funnel)
     for name, part in frame.groupby("set", sort=False):

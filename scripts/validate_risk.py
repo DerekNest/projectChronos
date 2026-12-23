@@ -1,4 +1,4 @@
-﻿"""
+"""
 scripts/validate_risk.py  —  PYTHON SCRIPT (deterministic, no llm)
 
 architecture note: synchronous by design. called via run_in_executor() from
@@ -21,14 +21,14 @@ kelly criterion for binary markets:
 
   this is the fraction of bankroll that maximizes expected log-growth.
   we use KELLY_FRACTION * f* (default 0.5 = half-kelly) to account for
-  model miscalibration. full kelly assumes a perfectly calibrated model;
-  our brier score of 0.1132 is good but not perfect — half-kelly cuts
-  ruin risk substantially at modest cost to long-run growth rate.
+  model miscalibration. full kelly assumes a perfectly calibrated model,
+  which this one is not: see the evaluation section of the README.
 
   position_size_usd = min(kelly_fraction * f* * bankroll, MAX_POSITION_USD)
   then capped again at MAX_POSITION_PCT * bankroll to prevent concentration.
 
 gate checks (in order, fail-fast):
+  0. input sanity              — finite numbers and valid probabilities
   1. concurrent position cap  — max open positions at once
   2. daily drawdown limit      — halt if daily loss exceeds threshold
   3. bankroll floor            — never bet if bankroll is below survival floor
@@ -38,6 +38,7 @@ gate checks (in order, fail-fast):
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -117,6 +118,23 @@ class SizingDecision:
 
 
 # ── gate checks ────────────────────────────────────────────────────────────────
+
+def _check_inputs(proposal: TradeProposal, state: RiskState) -> Optional[str]:
+    # every comparison with NaN is False, so a NaN would pass all the checks below
+    numbers = (
+        proposal.p_model, proposal.p_market, proposal.decimal_odds,
+        proposal.fill_price, proposal.signal_price,
+        state.bankroll, state.daily_start_bankroll,
+    )
+    if not all(math.isfinite(n) for n in numbers):
+        return "non-finite input"
+    if not 0.0 <= proposal.p_model <= 1.0 or not 0.0 < proposal.p_market < 1.0:
+        return (
+            f"probability out of range "
+            f"(p_model={proposal.p_model:.4f}, p_market={proposal.p_market:.4f})"
+        )
+    return None
+
 
 def _check_concurrent_cap(state: RiskState) -> Optional[str]:
     if state.concurrent_positions >= MAX_CONCURRENT:
@@ -253,6 +271,7 @@ def validate_and_size(proposal: TradeProposal, state: RiskState) -> SizingDecisi
 
     # ── gate ──────────────────────────────────────────────────────────────────
     for check_fn, args in [
+        (_check_inputs,          (proposal, state)),
         (_check_concurrent_cap,  (state,)),
         (_check_daily_drawdown,  (state,)),
         (_check_bankroll_floor,  (state,)),
