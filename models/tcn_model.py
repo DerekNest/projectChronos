@@ -3,9 +3,8 @@ models/tcn_model.py  —  TCN probability model for binary prediction market out
 
 architecture: temporal convolutional network with dilated causal convolutions.
 chosen over LSTM/transformer for three reasons specific to this use case:
-  1. fixed receptive field: with 4 layers at dilations [1,2,4,8] and kernel=3,
-     receptive field = 1 + 2*(3-1)*(1+2+4+8) = 61 ticks — covers the full
-     64-tick input window without padding artifacts at sequence boundaries
+  1. fixed receptive field: two blocks of 4 layers at dilations [1,2,4,8] with
+     kernel=3 see 121 ticks, more than the 64-tick input window (see below)
   2. parallelizable: unlike LSTM, all timesteps computed simultaneously —
      critical for the batched multi-market inference in orchestrator.py
   3. stable gradients: residual connections prevent vanishing gradients across
@@ -23,13 +22,9 @@ output head:
 receptive field calculation:
   each dilated causal conv layer with kernel k and dilation d covers:
     (k - 1) * d timesteps of history
-  stacked layers [d=1, d=2, d=4, d=8] with k=3:
-    layer 1: (3-1)*1  = 2  ticks
-    layer 2: (3-1)*2  = 4  ticks
-    layer 3: (3-1)*4  = 8  ticks
-    layer 4: (3-1)*8  = 16 ticks
-  total receptive field: 1 + 2 + 4 + 8 + 16 = 31 ticks per block
-  with 2 blocks: 61 ticks — just covers the 64-tick window
+  every residual layer has two convolutions, so with k=3 and d=[1, 2, 4, 8]:
+    one block:  1 + 2 * 2 * (1+2+4+8) = 61 ticks
+    two blocks: 1 + 2 * 60            = 121 ticks
 """
 
 import torch
@@ -139,7 +134,7 @@ class TCNProbabilityModel(nn.Module):
         super().__init__()
 
         # block 1: expand input features to working channel width
-        # dilations [1, 2, 4, 8] give receptive field of 31 ticks
+        # dilations [1, 2, 4, 8] give receptive field of 61 ticks
         self.block1 = nn.Sequential(
             TCNResidualBlock(n_features,  32,         kernel_size, dilation=1),
             TCNResidualBlock(32,          n_channels, kernel_size, dilation=2),
@@ -148,7 +143,7 @@ class TCNProbabilityModel(nn.Module):
         )
 
         # block 2: same dilation pattern, same channel width
-        # second pass extends effective receptive field to ~61 ticks
+        # second pass extends the receptive field to 121 ticks
         self.block2 = nn.Sequential(
             TCNResidualBlock(n_channels, n_channels, kernel_size, dilation=1),
             TCNResidualBlock(n_channels, n_channels, kernel_size, dilation=2),

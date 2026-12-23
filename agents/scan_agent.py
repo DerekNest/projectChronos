@@ -1,4 +1,4 @@
-﻿"""
+"""
 scan_agent.py  —  PYTHON SCRIPT (i/o bound, deterministic market discovery)
 
 architecture note: purely deterministic i/o and filtering. no llm calls,
@@ -286,6 +286,8 @@ class PolymarketScanner:
                     "limit": GAMMA_PAGE_SIZE, 
                     "offset": offset,
                     "order": "volume24hr",  # NO UNDERSCORE. this caused the 422.
+                    "ascending": "false",   # default is ascending: quietest markets first
+                    "include_tag": "true",  # tags are omitted unless requested
                 },
             )
             if not data:
@@ -373,11 +375,14 @@ class PolymarketScanner:
             )
             return None
 
+        # the clob lists both sides worst price first, so sort before taking the top
         try:
-            best_bid  = float(bids[0]["price"])
-            best_ask  = float(asks[0]["price"])
-            bid_depth = sum(float(b["size"]) for b in bids[:3])
-            ask_depth = sum(float(a["size"]) for a in asks[:3])
+            bids = sorted(((float(b["price"]), float(b["size"])) for b in bids), reverse=True)
+            asks = sorted((float(a["price"]), float(a["size"])) for a in asks)
+            best_bid  = bids[0][0]
+            best_ask  = asks[0][0]
+            bid_depth = sum(size for _, size in bids[:3])
+            ask_depth = sum(size for _, size in asks[:3])
         except (KeyError, ValueError, IndexError) as exc:
             logger.warning(f"[BOOK] parse error {snap.market_id}: {exc}")
             return None

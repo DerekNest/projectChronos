@@ -30,6 +30,7 @@ Space complexity: O(M + C) where C = MAX_CONCURRENT_POSITIONS task slots
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -57,6 +58,7 @@ from scripts.validate_risk import (
     RiskState, TradeProposal, validate_and_size,
 )
 
+os.makedirs("data/logs", exist_ok=True)   # FileHandler needs it at import
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [ORCH] %(message)s",
@@ -188,6 +190,8 @@ probability must be between 0.0 and 1.0. no other text."""
         raw = resp.choices[0].message.content.strip()
         data = json.loads(raw)
         p = float(data["probability"])
+        if not math.isfinite(p):           # json.loads accepts NaN, and min() would turn it into 0.95
+            raise ValueError(f"non-finite probability: {p}")
         p = max(0.05, min(0.95, p))        # enforce calibration guardrails from predict SKILL
         logger.info(f"[PREDICT] {model_key}: p={p:.4f} — {data.get('reasoning', '')[:80]}")
         return model_key, p
@@ -347,6 +351,11 @@ respond ONLY with valid json:
                 "improvement_suggestion": "", "recalibration_flag": False}
 
 
+# held from the risk check until the position is recorded, so that concurrent tasks
+# cannot all pass the position cap before any of them has counted against it
+_order_lock = asyncio.Lock()
+
+
 # ── main pipeline per market ──────────────────────────────────────────────────
 
 async def process_market(
@@ -426,6 +435,28 @@ async def process_market(
             f"[PIPELINE] {market_id} no trade — "
             f"edge={predict_result['edge']:.4f} ev={predict_result['ev']:.4f}"
         )
+        return
+
+    async with _order_lock:
+        await _size_and_open(
+            snapshot, predict_result, risk_state, open_positions, session, executor,
+        )
+
+
+async def _size_and_open(
+    snapshot: MarketSnapshot,
+    predict_result: dict,
+    risk_state: RiskState,
+    open_positions: dict[str, Position],
+    session: aiohttp.ClientSession,
+    executor: ThreadPoolExecutor,
+) -> None:
+    """risk gate, order submission and position bookkeeping. caller holds _order_lock."""
+    market_id = snapshot.market_id
+    loop = asyncio.get_running_loop()
+
+    if market_id in open_positions:
+        logger.info(f"[PIPELINE] {market_id} already has an open position - skip")
         return
 
     # ── stage 5: risk gate (SYNCHRONOUS — run in executor to avoid blocking event loop) ──
@@ -538,7 +569,7 @@ def _load_tcn_model() -> None:
 
     if os.path.exists(weights_path):
         try:
-            checkpoint = torch.load(weights_path, map_location=_tcn_device)
+            checkpoint = torch.load(weights_path, map_location=_tcn_device, weights_only=True)
             model = TCNProbabilityModel().to(_tcn_device)
             model.load_state_dict(checkpoint["model_state_dict"])
             model.eval()

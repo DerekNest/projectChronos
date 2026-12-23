@@ -1,4 +1,4 @@
-﻿"""
+"""
 config/settings.py  —  PYTHON SCRIPT (pure configuration, no logic)
 
 single source of truth for all tunable parameters across projectChronos.
@@ -34,7 +34,7 @@ class PredictConfig:
     ENSEMBLE_WEIGHTS: maps litellm model key -> weight in weighted average.
       keys must match LLM_MODELS dict in orchestrator.py exactly.
       weights must sum to 1.0 — validated at module load below.
-      source: predict/SKILL.md model track record table.
+      source: skills/predict/SKILL.md. the weights were set by hand.
 
     MIN_EDGE: minimum (p_model - p_market) required to generate a trade signal.
       0.04 = 4 percentage points of edge above market implied probability.
