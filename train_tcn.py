@@ -71,6 +71,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 sys.path.insert(0, str(Path(__file__).parent))
 from data_pipeline import MarketDataPipeline, OrderBookSnapshot
 
+Path("data/logs").mkdir(parents=True, exist_ok=True)   # FileHandler needs it at import
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [TRAIN] %(message)s",
@@ -209,6 +210,21 @@ class HistoricalMarketDataset(Dataset):
         return x, y
 
 
+def split_markets(files: list[Path], val_split: float, seed: int) -> set[str]:
+    """returns the ids (file stems) of the markets held out for validation."""
+    shuffled = list(files)
+    np.random.default_rng(seed).shuffle(shuffled)
+    n_val = max(int(len(shuffled) * val_split), 1)
+    return {f.stem for f in shuffled[:n_val]}
+
+
+def split_indices(market_ids: list[str], val_market_ids: set[str]) -> tuple[list[int], list[int]]:
+    """assigns every window to train or val according to the market it came from."""
+    train = [i for i, mid in enumerate(market_ids) if mid not in val_market_ids]
+    val   = [i for i, mid in enumerate(market_ids) if mid in val_market_ids]
+    return train, val
+
+
 # ── loss function ──────────────────────────────────────────────────────────────
 
 class FocalCalibrationLoss(nn.Module):
@@ -264,12 +280,8 @@ def train(args: argparse.Namespace) -> None:
     if args.max_markets:
         all_files = all_files[:args.max_markets]
 
-    rng      = np.random.default_rng(args.seed)
-    shuffled = all_files.copy()
-    rng.shuffle(shuffled)
-
-    n_val_markets  = max(int(len(shuffled) * args.val_split), 1)
-    val_market_ids = {f.stem for f in shuffled[:n_val_markets]}
+    val_market_ids  = split_markets(all_files, args.val_split, args.seed)
+    n_val_markets   = len(val_market_ids)
     n_train_markets = len(all_files) - n_val_markets
 
     logger.info(f"loading dataset from {args.data_dir}...")
@@ -280,14 +292,7 @@ def train(args: argparse.Namespace) -> None:
     )
 
     # assign each window to train or val based on its source market
-    train_indices = [
-        i for i, mid in enumerate(full_dataset._market_ids)
-        if mid not in val_market_ids
-    ]
-    val_indices = [
-        i for i, mid in enumerate(full_dataset._market_ids)
-        if mid in val_market_ids
-    ]
+    train_indices, val_indices = split_indices(full_dataset._market_ids, val_market_ids)
 
     train_dataset = Subset(full_dataset, train_indices)
     val_dataset   = Subset(full_dataset, val_indices)
@@ -386,7 +391,7 @@ def train(args: argparse.Namespace) -> None:
         model.eval()
         val_brier_sum = 0.0
         val_loss_sum  = 0.0
-        val_n_batches = 0
+        val_n_windows = 0
 
         with torch.no_grad():
             for batch_x, batch_y in val_loader:
@@ -396,13 +401,15 @@ def train(args: argparse.Namespace) -> None:
                 p_hat, logit, sigma = model(batch_x)
                 logit = logit.squeeze(-1)
 
-                val_loss_sum  += criterion(logit, batch_y).item()
-                val_brier_sum += brier_score(logit, batch_y)
-                val_n_batches += 1
+                # weight by batch size: the last batch is usually shorter
+                n = len(batch_y)
+                val_loss_sum  += criterion(logit, batch_y).item() * n
+                val_brier_sum += brier_score(logit, batch_y) * n
+                val_n_windows += n
 
         avg_train_loss = np.mean(train_losses)
-        avg_val_loss   = val_loss_sum  / max(val_n_batches, 1)
-        avg_val_brier  = val_brier_sum / max(val_n_batches, 1)
+        avg_val_loss   = val_loss_sum  / max(val_n_windows, 1)
+        avg_val_brier  = val_brier_sum / max(val_n_windows, 1)
         current_lr     = optimizer.param_groups[0]["lr"]
         epoch_time     = time.time() - epoch_start
 

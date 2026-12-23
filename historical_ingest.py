@@ -16,18 +16,18 @@ any deviation in field semantics (e.g. treating a cumulative volume as a
 that the live inference pipeline never produces — a training/serving skew
 that silently degrades brier scores without a traceable root cause.
 
-data sources:
-  gamma api:  https://gamma-api.polymarket.com
-    - /markets           → resolved market metadata (condition_id, outcome, expiry)
-    - /events            → group markets by event for batch fetching
-  clob api:   https://clob.polymarket.com
-    - /trades            → individual matched trades (price, size, timestamp)
-    - /book              → order book snapshots (best bid/ask, depth)
+data sources (public, no key):
+  gamma api:  https://gamma-api.polymarket.com/markets
+    resolved market metadata (condition_id, outcome, expiry)
+  data api:   https://data-api.polymarket.com/v2/trades
+    individual fills (price, size, side, timestamp)
 
-rate limits (as of 2025):
-  gamma: ~100 req/min unauthenticated
-  clob:  ~120 req/min unauthenticated
-  we throttle to 80 req/min with asyncio semaphore + sleep to stay safe.
+until april 2026 the fills came from the goldsky orderbook subgraph, which has
+since been shut down. the code that read it computed price upside down (tokens per
+USDC), so every price was clipped to 0.99. the committed checkpoint was trained on
+that data. see the evaluation section of the README.
+
+we throttle to about 80 req/min per worker with a sleep before every request.
 
 output: data/historical/<condition_id>.parquet
   columns match OrderBookSnapshot fields exactly, plus 'outcome' (int 0/1).
@@ -37,6 +37,7 @@ output: data/historical/<condition_id>.parquet
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -51,6 +52,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+Path("data/logs").mkdir(parents=True, exist_ok=True)   # FileHandler needs it at import
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [INGEST] %(message)s",
@@ -64,8 +66,7 @@ logger = logging.getLogger(__name__)
 # ── api endpoints ──────────────────────────────────────────────────────────────
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
-CLOB_BASE  = "https://clob.polymarket.com"
-GOLDSKY_URL = "https://api.goldsky.com/api/public/project_cl6mb8i9h0003e201j6li0diw/subgraphs/orderbook-subgraph/0.0.1/gn"
+DATA_API_BASE = "https://data-api.polymarket.com/v2"
 
 OUTPUT_DIR      = Path("data/historical")
 TICK_INTERVAL_S = 60          # synthesize 1-min ticks from raw trade stream
@@ -73,6 +74,7 @@ MIN_TICKS       = 80          # discard markets with fewer ticks (pipeline needs
 MAX_MARKETS     = 2000        # cap to prevent unbounded runs; increase for full dataset
 CONCURRENCY     = 8           # parallel market fetches (well below rate limit)
 REQUEST_DELAY_S = 0.75        # per-request floor delay → ~80 req/min effective rate
+LOOKBACK_DAYS   = 30          # only fetch trades from the last 30 days before expiry
 
 
 # ── data contracts ─────────────────────────────────────────────────────────────
@@ -129,78 +131,78 @@ async def _get_json(
 
 # ── phase 1: discover resolved markets ────────────────────────────────────────
 
+def _json_list(raw) -> Optional[list]:
+    """gamma returns list fields as json strings; returns None if unparseable."""
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def parse_resolved_market(m: dict) -> Optional[ResolvedMarket]:
+    """
+    converts one gamma /markets entry into a ResolvedMarket.
+    returns None unless the market is binary and clearly settled.
+    """
+    prices = _json_list(m.get("outcomePrices"))
+    try:
+        yes_price = float(prices[0])
+    except (ValueError, IndexError, TypeError):
+        return None
+
+    if yes_price >= 0.95:
+        outcome = 1
+    elif yes_price <= 0.05:
+        outcome = 0
+    else:
+        return None
+
+    outcomes = _json_list(m.get("outcomes"))
+    if outcomes is None or len(outcomes) != 2:
+        return None
+
+    # very old markets settle at ["0", "0"]: neither side was paid, so no label
+    try:
+        if outcome == 0 and float(prices[1]) < 0.95:
+            return None
+    except (ValueError, IndexError, TypeError):
+        return None
+
+    condition_id = m.get("conditionId") or m.get("id")
+    expiry_str   = m.get("endDate") or m.get("closedTime")
+    if not condition_id or not expiry_str:
+        return None
+    try:
+        expiry_ts = pd.Timestamp(expiry_str).timestamp()
+    except ValueError:
+        return None
+
+    token_ids = _json_list(m.get("clobTokenIds"))   # index 0 is the YES token
+    return ResolvedMarket(
+        condition_id = str(condition_id),
+        question     = m.get("question", ""),
+        outcome      = outcome,
+        expiry_ts    = expiry_ts,
+        yes_token_id = str(token_ids[0]) if token_ids else None,
+    )
+
+
 async def fetch_resolved_markets(session: aiohttp.ClientSession) -> list[ResolvedMarket]:
-    import json as _json
     resolved: list[ResolvedMarket] = []
     offset = 0
     page_size = 100
 
     while len(resolved) < MAX_MARKETS:
-        data = await _get_json(
+        markets = await _get_json(
             session,
             f"{GAMMA_BASE}/markets",
-            params={"closed": "true", "limit": page_size, "offset": offset, "end_date_min": "2024-10-01",},
+            params={"closed": "true", "limit": page_size, "offset": offset, "end_date_min": "2024-10-01"},
         )
-        if not data:
-            break
-        markets = data if isinstance(data, list) else data.get("markets", [])
         if not markets:
             break
-
-        for m in markets:
-            raw_prices = m.get("outcomePrices")
-            if not raw_prices:
-                continue
-            try:
-                prices = _json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
-                yes_price = float(prices[0])
-            except (ValueError, IndexError, TypeError):
-                continue
-
-            if yes_price >= 0.95:
-                outcome = 1
-            elif yes_price <= 0.05:
-                outcome = 0
-            else:
-                continue
-
-            raw_outcomes = m.get("outcomes", "")
-            try:
-                outcomes_list = _json.loads(raw_outcomes) if isinstance(raw_outcomes, str) else raw_outcomes
-            except Exception:
-                continue
-            if not isinstance(outcomes_list, list) or len(outcomes_list) != 2:
-                continue
-
-            # extract YES token id (index 0 of clobTokenIds)
-            raw_token_ids = m.get("clobTokenIds")
-            yes_token_id = None
-            if raw_token_ids:
-                try:
-                    token_ids = _json.loads(raw_token_ids) if isinstance(raw_token_ids, str) else raw_token_ids
-                    yes_token_id = str(token_ids[0]) if token_ids else None
-                except Exception:
-                    pass
-
-            expiry_str = m.get("endDate") or m.get("closedTime")
-            if not expiry_str:
-                continue
-            try:
-                expiry_ts = pd.Timestamp(expiry_str).timestamp()
-            except Exception:
-                continue
-
-            condition_id = m.get("conditionId") or m.get("id")
-            if not condition_id:
-                continue
-
-            resolved.append(ResolvedMarket(
-                condition_id  = str(condition_id),
-                question      = m.get("question", ""),
-                outcome       = outcome,
-                expiry_ts     = expiry_ts,
-                yes_token_id  = yes_token_id,   # <-- new field
-            ))
+        parsed = (parse_resolved_market(m) for m in markets)
+        resolved.extend(p for p in parsed if p is not None)
 
         logger.info(f"fetched page offset={offset} — {len(resolved)} resolved markets so far")
         offset += page_size
@@ -210,77 +212,82 @@ async def fetch_resolved_markets(session: aiohttp.ClientSession) -> list[Resolve
     logger.info(f"discovered {len(resolved)} resolved binary markets")
     return resolved[:MAX_MARKETS]
 
-# ── phase 2: fetch raw clob trades for one market ─────────────────────────────
+
+# ── phase 2: fetch raw trades for one market ──────────────────────────────────
+
+def parse_trade_rows(
+    rows: list[dict],
+    yes_token_id: str,
+    start_ts: float,
+    end_ts: float,
+) -> list[dict]:
+    """
+    converts polymarket data api rows into the trade dicts reconstruct_snapshots
+    expects. keeps only fills in the YES token with start_ts <= timestamp <= end_ts.
+
+    price is USDC paid per YES token, clipped to [0.01, 0.99].
+    size is the USDC notional of the fill (price * tokens).
+    identical fills in the same second collapse to one row, as they always have
+    in this script.
+    """
+    trades: dict[tuple, dict] = {}
+    for row in rows:
+        if str(row["token_id"]) != yes_token_id:
+            continue
+        ts = float(row["timestamp"])
+        if not start_ts <= ts <= end_ts:
+            continue
+        price, tokens = float(row["price"]), float(row["size"])
+        trades[(ts, row["side"], price, tokens)] = {
+            "timestamp": ts,
+            "price":     float(np.clip(price, 0.01, 0.99)),
+            "size":      price * tokens,
+            "side":      row["side"],
+        }
+    return list(trades.values())
+
 
 async def fetch_clob_trades(
     session: aiohttp.ClientSession,
     condition_id: str,
     expiry_ts: float,
     yes_token_id: str | None = None,
+    max_pages: Optional[int] = None,
 ) -> Optional[pd.DataFrame]:
+    """
+    pages through every fill in a market, newest first, back to 30 days before
+    expiry. taker_only=false returns maker and taker rows, which is what the
+    orderFilledEvents subgraph used to return.
+
+    returns None if any page fails or max_pages is exceeded, so that a partial
+    history is never mistaken for a complete one.
+    """
     if not yes_token_id:
         return None
 
-    lookback_cutoff = int(expiry_ts - (30 * 86400))
-    all_trades = {}
+    lookback_cutoff = expiry_ts - LOOKBACK_DAYS * 86400
+    rows: list[dict] = []
+    params = {"condition": condition_id, "taker_only": "false", "limit": 1000}
+    pages = 0
 
-    for asset_field, side_label in [("makerAssetId", "SELL"), ("takerAssetId", "BUY")]:
-        last_ts = lookback_cutoff
-        while True:
-            query = (
-                '{ orderFilledEvents('
-                'first: 1000 '
-                'orderBy: timestamp '
-                'orderDirection: asc '
-                f'where: {{ {asset_field}: "{yes_token_id}", timestamp_gte: "{last_ts}" }}'
-                ') { timestamp makerAssetId makerAmountFilled takerAmountFilled } }'
-            )
-            try:
-                await asyncio.sleep(REQUEST_DELAY_S)
-                async with session.post(
-                    GOLDSKY_URL,
-                    json={"query": query},
-                    headers={"Content-Type": "application/json"},
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    if resp.status != 200:
-                        break
-                    result = await resp.json(content_type=None)
-            except Exception:
-                break
+    while True:
+        data = await _get_json(session, f"{DATA_API_BASE}/trades", params=params)
+        if data is None:
+            return None
+        page = data["data"]
+        rows.extend(page)
+        pages += 1
+        if not page or not data["pagination"]["has_more"]:
+            break
+        if float(page[-1]["timestamp"]) < lookback_cutoff:
+            break
+        if max_pages is not None and pages >= max_pages:
+            logger.info(f"{condition_id} has more than {max_pages} pages of trades - skip")
+            return None
+        params = {"cursor": data["pagination"]["next_cursor"]}
 
-            events = result.get("data", {}).get("orderFilledEvents", [])
-            if not events:
-                break
-
-            for e in events:
-                ts    = int(e.get("timestamp", 0))
-                maker = float(e.get("makerAmountFilled", 1))
-                taker = float(e.get("takerAmountFilled", 1))
-                if ts > int(expiry_ts):
-                    break
-                if asset_field == "makerAssetId":
-                    price = maker / taker if taker > 0 else 0.5
-                else:
-                    price = taker / maker if maker > 0 else 0.5
-
-                price = float(np.clip(price, 0.01, 0.99))
-                key = (ts, round(maker), round(taker))
-                all_trades[key] = {
-                    "timestamp": float(ts),
-                    "price":     price,
-                    "size":      taker / 1e6 if asset_field == "makerAssetId" else maker / 1e6,
-                    "side":      side_label,
-                }
-
-            if len(events) < 1000:
-                break
-            last_ts = int(events[-1]["timestamp"])
-
-    if not all_trades:
-        return None
-
-    return _trades_to_df(list(all_trades.values()))
+    trades = parse_trade_rows(rows, yes_token_id, lookback_cutoff, expiry_ts)
+    return _trades_to_df(trades) if trades else None
 
 
 def _trades_to_df(trades: list[dict]) -> pd.DataFrame:
@@ -396,7 +403,8 @@ def reconstruct_snapshots(
     tick_agg["outcome"] = outcome
 
     # convert index back to unix float timestamp to match OrderBookSnapshot.timestamp
-    tick_agg["timestamp"] = tick_agg.index.astype(np.int64) // 1_000_000_000
+    # (as_unit makes this independent of the resolution pandas picked for the index)
+    tick_agg["timestamp"] = tick_agg.index.as_unit("s").astype(np.int64)
 
     # select and rename to exactly match OrderBookSnapshot field names
     snapshot_df = tick_agg[[
@@ -469,7 +477,6 @@ async def process_single_market(session, market, semaphore, stats):
             market.expiry_ts,
             yes_token_id=market.yes_token_id,   # pass token id
         )
-    # ... rest unchanged
 
     if trades_df is None or len(trades_df) < MIN_TICKS:
         logger.info(f"skip {market.condition_id} — insufficient trade history ({len(trades_df) if trades_df is not None else 0} trades)")
